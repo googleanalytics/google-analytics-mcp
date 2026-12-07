@@ -305,6 +305,8 @@ class TestStateEvictionProtections(unittest.IsolatedAsyncioTestCase):
         c3 = _make_client("http://127.0.0.1:8003/cb", client_id="client-3")
         await provider.register_client(c1)
         await provider.register_client(c2)
+        # Mark both clients as having completed a Google login.
+        provider._authenticated_clients.update({"client-1", "client-2"})
 
         with self.assertRaises(RegistrationError):
             await provider.register_client(c3)
@@ -312,12 +314,55 @@ class TestStateEvictionProtections(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(await provider.get_client("client-2"))
         self.assertIsNone(await provider.get_client("client-3"))
 
-        # Once client-2 becomes idle past TTL, pruning frees room for client-3
+        # Once client-2 becomes idle past the authenticated TTL, pruning frees
+        # room for client-3.
         provider._client_last_used["client-2"] = time.time() - 7200
         await provider.register_client(c3)
         self.assertIsNotNone(await provider.get_client("client-1"))
         self.assertIsNone(await provider.get_client("client-2"))
         self.assertIsNotNone(await provider.get_client("client-3"))
+
+    async def test_unauthenticated_register_flood_cannot_lock_out_new_clients(
+        self,
+    ):
+        provider = _make_provider(
+            max_stored_entries=3,
+            client_idle_ttl_seconds=86400 * 7,
+            unauthenticated_client_idle_ttl_seconds=900,
+        )
+        authed = _make_client("http://127.0.0.1:8001/cb", client_id="authed")
+        in_flight = _make_client(
+            "http://127.0.0.1:8002/cb", client_id="in-flight"
+        )
+        spam_1 = _make_client("http://127.0.0.1:8003/cb", client_id="spam-1")
+        legit_new = _make_client(
+            "http://127.0.0.1:8004/cb", client_id="legit-new"
+        )
+
+        await provider.register_client(authed)
+        provider._authenticated_clients.add("authed")
+        await provider.register_client(in_flight)
+        await provider.authorize(
+            in_flight, _make_auth_params("http://127.0.0.1:8002/cb")
+        )
+        await provider.register_client(spam_1)
+
+        # Even before the 15-minute TTL expires, a new registration evicts the
+        # idle never-authenticated spam client while keeping authed & in-flight
+        # clients intact.
+        await provider.register_client(legit_new)
+        self.assertIsNotNone(await provider.get_client("authed"))
+        self.assertIsNotNone(await provider.get_client("in-flight"))
+        self.assertIsNone(await provider.get_client("spam-1"))
+        self.assertIsNotNone(await provider.get_client("legit-new"))
+
+        # Short TTL (15 min) prunes never-authenticated clients while keeping
+        # authenticated clients for the full 7 days.
+        provider._client_last_used["authed"] = time.time() - 1800
+        provider._client_last_used["legit-new"] = time.time() - 1800
+        provider._prune_idle_clients()
+        self.assertIsNotNone(await provider.get_client("authed"))
+        self.assertIsNone(await provider.get_client("legit-new"))
 
     async def test_refresh_does_not_accumulate_access_tokens(self):
         provider = _make_provider(max_stored_entries=2)

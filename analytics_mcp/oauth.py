@@ -66,6 +66,7 @@ _FORBIDDEN_SCHEMES = frozenset(
 _AUTH_CODE_TTL_SECONDS = 300
 _DEFAULT_TOKEN_TTL_SECONDS = 3600
 _CLIENT_IDLE_TTL_SECONDS = 86400 * 7
+_UNAUTHENTICATED_CLIENT_IDLE_TTL_SECONDS = 900
 _MAX_STORED_ENTRIES = 10000
 _MAX_PENDING_PER_CLIENT = 100
 
@@ -202,6 +203,9 @@ class GoogleOAuthProvider(
         max_stored_entries: int = _MAX_STORED_ENTRIES,
         max_pending_per_client: int = _MAX_PENDING_PER_CLIENT,
         client_idle_ttl_seconds: int = _CLIENT_IDLE_TTL_SECONDS,
+        unauthenticated_client_idle_ttl_seconds: int = (
+            _UNAUTHENTICATED_CLIENT_IDLE_TTL_SECONDS
+        ),
     ) -> None:
         if not google_client_id or not google_client_secret:
             raise ValueError(
@@ -225,11 +229,15 @@ class GoogleOAuthProvider(
         self._max_stored_entries = max_stored_entries
         self._max_pending_per_client = max_pending_per_client
         self._client_idle_ttl_seconds = client_idle_ttl_seconds
+        self._unauthenticated_client_idle_ttl_seconds = (
+            unauthenticated_client_idle_ttl_seconds
+        )
 
         self._clients: OrderedDict[str, OAuthClientInformationFull] = (
             OrderedDict()
         )
         self._client_last_used: Dict[str, float] = {}
+        self._authenticated_clients: set[str] = set()
         self._pending_authorizations: OrderedDict[
             str, _PendingAuthorization
         ] = OrderedDict()
@@ -266,27 +274,43 @@ class GoogleOAuthProvider(
         for k in expired_tokens:
             self._access_tokens.pop(k, None)
 
-    def _prune_idle_clients(self) -> None:
-        """Removes idle clients with no active tokens or in-flight flows."""
-        now = time.time()
-        active_client_ids = (
+    def _active_client_ids(self) -> set[str]:
+        """Returns client IDs with active tokens or in-flight OAuth flows."""
+        return (
             {v.client_id for v in self._pending_authorizations.values()}
             | {v.client_id for v in self._auth_codes.values()}
             | {v.client_id for v in self._access_tokens.values()}
             | {v.client_id for v in self._refresh_tokens.values()}
         )
-        stale_clients = [
-            cid
-            for cid in list(self._clients)
-            if cid not in active_client_ids
-            and (
-                now - self._client_last_used.get(cid, 0.0)
-                > self._client_idle_ttl_seconds
+
+    def _prune_idle_clients(self) -> set[str]:
+        """Removes idle clients with no active tokens or in-flight flows.
+
+        Clients that have completed at least one Google login use
+        ``_client_idle_ttl_seconds`` (7 days); never-authenticated clients use
+        ``_unauthenticated_client_idle_ttl_seconds`` (15 minutes).
+
+        Returns:
+            The set of client IDs currently active in tokens or in-flight flows.
+        """
+        now = time.time()
+        active_client_ids = self._active_client_ids()
+        stale_clients = []
+        for cid in list(self._clients):
+            if cid in active_client_ids:
+                continue
+            ttl = (
+                self._client_idle_ttl_seconds
+                if cid in self._authenticated_clients
+                else self._unauthenticated_client_idle_ttl_seconds
             )
-        ]
+            if now - self._client_last_used.get(cid, 0.0) > ttl:
+                stale_clients.append(cid)
         for cid in stale_clients:
             self._clients.pop(cid, None)
             self._client_last_used.pop(cid, None)
+            self._authenticated_clients.discard(cid)
+        return active_client_ids
 
     def _touch_client(self, client_id: str) -> None:
         """Updates last-used timestamp for an existing registered client."""
@@ -363,18 +387,33 @@ class GoogleOAuthProvider(
             return
 
         self._prune_expired()
-        self._prune_idle_clients()
+        active_client_ids = self._prune_idle_clients()
         if (
             client_info.client_id not in self._clients
             and len(self._clients) >= self._max_stored_entries
         ):
-            raise RegistrationError(
-                error="invalid_client_metadata",
-                error_description=(
-                    "Maximum number of registered clients reached. "
-                    "Please try again later."
+            # Evict the oldest idle never-authenticated client before rejecting
+            # so unauthenticated /register floods cannot lock out real clients.
+            evict_id = next(
+                (
+                    cid
+                    for cid in self._clients
+                    if cid not in self._authenticated_clients
+                    and cid not in active_client_ids
                 ),
+                None,
             )
+            if evict_id is not None:
+                self._clients.pop(evict_id, None)
+                self._client_last_used.pop(evict_id, None)
+            else:
+                raise RegistrationError(
+                    error="invalid_client_metadata",
+                    error_description=(
+                        "Maximum number of registered clients reached. "
+                        "Please try again later."
+                    ),
+                )
         self._clients[client_info.client_id] = client_info
         self._client_last_used[client_info.client_id] = time.time()
         self._clients.move_to_end(client_info.client_id)
@@ -638,6 +677,7 @@ class GoogleOAuthProvider(
             google_access_token=authorization_code.google_access_token,
             refresh_token_id=mcp_refresh_token,
         )
+        self._authenticated_clients.add(client.client_id)
 
         if mcp_refresh_token and authorization_code.google_refresh_token:
             self._refresh_tokens[mcp_refresh_token] = GoogleRefreshToken(

@@ -224,9 +224,31 @@ pipx run analytics-mcp \
     --transport http --stateless-http --oauth --host 0.0.0.0 --port 8080
   ```
 
-  Note: The built-in `--oauth` provider stores dynamic client registrations,
-  pending authorization state, and refresh tokens in process memory (run as a
-  single instance or with sticky sessions; restarts require re-authentication).
+  Note: The built-in `--oauth` provider issues opaque server-side MCP tokens
+  (keeping upstream Google access and refresh tokens strictly on the server)
+  and stores Dynamic Client Registration (DCR) entries, pending authorization
+  state, and token mappings in process memory (run as a single instance or with
+  sticky sessions; restarts require re-authentication).
+
+  By default, `--oauth` only allows MCP clients to register loopback HTTP
+  redirect URIs (`http://localhost`, `http://127.0.0.1`, `http://[::1]` on any
+  port). For hosted web MCP clients, explicitly allowlist their documented
+  callback URLs (matched exactly) using `ANALYTICS_MCP_ALLOWED_REDIRECT_URIS`
+  (or `--allowed-redirect-uris`):
+
+  ```shell
+  export ANALYTICS_MCP_ALLOWED_REDIRECT_URIS="https://claude.ai/api/mcp/auth_callback"
+  ```
+
+  To also require an RFC 7591 Bearer initial access token on `POST /register`,
+  set `ANALYTICS_MCP_DCR_TOKEN` (or `--dcr-token`). Leave this unset for
+  standard MCP clients such as `claude.ai`, Claude Code, or Gemini CLI that
+  rely on open DCR, and set it only in managed environments where you control
+  client provisioning.
+
+  Built-in OAuth rate limiting keys on the peer socket IP; behind a reverse
+  proxy or Cloud Run (where requests may share a proxy peer IP), pair this with
+  edge rate limiting such as Cloud Armor for larger multi-user deployments.
 
 ### Deploy with Docker & Google Cloud Run 🐳
 
@@ -242,6 +264,8 @@ variables:
 | `ANALYTICS_MCP_ALLOW_WRITE` | `--allow-write` | `false` | Enable tools that create or modify Google Analytics resources. |
 | `ANALYTICS_MCP_OAUTH` | `--oauth` | `false` | Enable the built-in MCP OAuth 2.1 Authorization Server. |
 | `ANALYTICS_MCP_ISSUER_URL` | `--issuer-url` | `http://<host>:<port>` | Public HTTPS base URL of the service when OAuth is enabled. |
+| `ANALYTICS_MCP_ALLOWED_REDIRECT_URIS` | `--allowed-redirect-uris` | none (loopback only) | Comma-separated redirect URIs that MCP clients may register when OAuth is enabled, matched exactly. |
+| `ANALYTICS_MCP_DCR_TOKEN` | `--dcr-token` | — | Optional Bearer initial access token required for `POST /register` when OAuth is enabled. |
 | `GOOGLE_OAUTH_CLIENT_ID` | — | — | Google OAuth 2.0 Web Client ID (required when OAuth is enabled). |
 | `GOOGLE_OAUTH_CLIENT_SECRET` | — | — | Google OAuth 2.0 Web Client Secret (inject via Secret Manager in production). |
 
@@ -279,6 +303,8 @@ variables:
 
   # 3. Set ANALYTICS_MCP_ISSUER_URL to the deployed Cloud Run URL and add
   #    <SERVICE_URL>/oauth/callback to Authorized redirect URIs in Cloud Console
+  #    (also add ANALYTICS_MCP_ALLOWED_REDIRECT_URIS for hosted web MCP clients
+  #    such as https://claude.ai/api/mcp/auth_callback)
   SERVICE_URL=$(gcloud run services describe analytics-mcp --region us-central1 --format="value(status.url)")
   gcloud run services update analytics-mcp \
     --region us-central1 \

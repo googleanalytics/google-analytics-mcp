@@ -26,7 +26,11 @@ from typing import Sequence
 from urllib.parse import urlparse
 
 import analytics_mcp.coordinator as coordinator
-from analytics_mcp.oauth import GoogleOAuthProvider, build_oauth_components
+from analytics_mcp.oauth import (
+    GoogleOAuthProvider,
+    OAuthSecurityMiddleware,
+    build_oauth_components,
+)
 import mcp.server
 from mcp.server.lowlevel import NotificationOptions
 from mcp.server.models import InitializationOptions
@@ -153,6 +157,26 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "ANALYTICS_MCP_ISSUER_URL (or http://<host>:<port> if unset)."
         ),
     )
+    parser.add_argument(
+        "--allowed-redirect-uris",
+        default=None,
+        help=(
+            "Comma-separated redirect URIs that MCP clients may register when "
+            "--oauth is enabled, matched exactly. Loopback HTTP redirect URIs "
+            "(http://localhost, http://127.0.0.1, http://[::1] on any port) "
+            "are always allowed. Defaults to "
+            "ANALYTICS_MCP_ALLOWED_REDIRECT_URIS."
+        ),
+    )
+    parser.add_argument(
+        "--dcr-token",
+        default=None,
+        help=(
+            "Optional RFC 7591 Bearer initial access token required for "
+            "POST /register when --oauth is enabled. Defaults to "
+            "ANALYTICS_MCP_DCR_TOKEN."
+        ),
+    )
     args = parser.parse_args(argv)
     if args.port is None:
         args.port = _default_port_from_env()
@@ -171,6 +195,7 @@ def build_http_app(args: argparse.Namespace):
     oauth_provider = None
     custom_routes = None
     transport_security = None
+    dcr_token = None
 
     explicit_issuer_url = (
         args.issuer_url or os.environ.get("ANALYTICS_MCP_ISSUER_URL") or ""
@@ -184,6 +209,20 @@ def build_http_app(args: argparse.Namespace):
                 "--oauth requires GOOGLE_OAUTH_CLIENT_ID and "
                 "GOOGLE_OAUTH_CLIENT_SECRET environment variables to be set."
             )
+        raw_allowed_uris = (
+            args.allowed_redirect_uris
+            if getattr(args, "allowed_redirect_uris", None) is not None
+            else os.environ.get("ANALYTICS_MCP_ALLOWED_REDIRECT_URIS", "")
+        )
+        allowed_redirect_uris = [
+            uri for uri in raw_allowed_uris.split(",") if uri.strip()
+        ]
+        dcr_token = (
+            getattr(args, "dcr_token", None)
+            or os.environ.get("ANALYTICS_MCP_DCR_TOKEN")
+            or ""
+        ).strip() or None
+
         default_host = (
             "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
         )
@@ -194,6 +233,13 @@ def build_http_app(args: argparse.Namespace):
             google_client_secret=client_secret,
             issuer_url=issuer_url,
             allow_write=args.allow_write,
+            allowed_redirect_uris=allowed_redirect_uris,
+        )
+        logger.info(
+            "MCP OAuth enabled: loopback redirect URIs allowed; additional "
+            "allowed redirect URIs: %s; DCR initial access token: %s.",
+            ", ".join(sorted(oauth_provider.allowed_redirect_uris)) or "(none)",
+            "enabled" if dcr_token else "disabled",
         )
         auth_settings, token_verifier, custom_routes = build_oauth_components(
             oauth_provider
@@ -218,7 +264,7 @@ def build_http_app(args: argparse.Namespace):
                 ],
             )
 
-    return app.streamable_http_app(
+    starlette_app = app.streamable_http_app(
         host=args.host,
         stateless_http=args.stateless_http,
         transport_security=transport_security,
@@ -227,6 +273,12 @@ def build_http_app(args: argparse.Namespace):
         auth_server_provider=oauth_provider,
         custom_starlette_routes=custom_routes,
     )
+    if args.oauth:
+        starlette_app.add_middleware(
+            OAuthSecurityMiddleware,
+            dcr_token=dcr_token,
+        )
+    return starlette_app
 
 
 async def run_server_async(allow_write: bool = False):
@@ -239,7 +291,7 @@ async def run_server_async(allow_write: bool = False):
             write_stream,
             InitializationOptions(
                 server_name=app.name,  # Use the server name defined above
-                server_version="1.1.0",
+                server_version="1.1.1",
                 capabilities=app.get_capabilities(
                     # Define server capabilities - consult MCP docs for options
                     notification_options=NotificationOptions(),

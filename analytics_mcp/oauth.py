@@ -681,6 +681,27 @@ class GoogleOAuthProvider(
                     "Requested scopes exceed those granted to the refresh token."
                 ),
             )
+        self._prune_expired()
+        self._touch_client(client.client_id)
+
+        # Verify capacity before calling Google so we never discard a rotated
+        # upstream refresh token if the token store is already full.
+        will_replace_existing = bool(
+            refresh_token.active_access_token
+            and refresh_token.active_access_token in self._access_tokens
+        )
+        if (
+            not will_replace_existing
+            and len(self._access_tokens) >= self._max_stored_entries
+        ):
+            raise TokenError(
+                error="invalid_request",
+                error_description=(
+                    "Maximum number of active sessions reached. "
+                    "Please try again later."
+                ),
+            )
+
         form_data = {
             "client_id": self.google_client_id,
             "client_secret": self.google_client_secret,
@@ -714,22 +735,10 @@ class GoogleOAuthProvider(
                 ),
             )
 
-        self._prune_expired()
-        self._touch_client(client.client_id)
-
         # Remove the previous MCP access token from this session so refreshes
         # never accumulate stale tokens in memory.
         if refresh_token.active_access_token:
             self._access_tokens.pop(refresh_token.active_access_token, None)
-
-        if len(self._access_tokens) >= self._max_stored_entries:
-            raise TokenError(
-                error="invalid_request",
-                error_description=(
-                    "Maximum number of active sessions reached. "
-                    "Please try again later."
-                ),
-            )
 
         google_access_token = token_data["access_token"]
         google_refresh_token = (

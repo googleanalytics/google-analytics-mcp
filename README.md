@@ -226,9 +226,9 @@ pipx run analytics-mcp \
 
   Note: The built-in `--oauth` provider issues opaque server-side MCP tokens
   (keeping upstream Google access and refresh tokens strictly on the server)
-  and stores dynamic client registrations, pending authorization state, and
-  token mappings in process memory (run as a single instance or with sticky
-  sessions; restarts require re-authentication).
+  and stores Dynamic Client Registration (DCR) entries, pending authorization
+  state, and token mappings in process memory (run as a single instance or with
+  sticky sessions; restarts require re-authentication).
 
   By default, `--oauth` only allows MCP clients to register loopback HTTP
   redirect URIs (`http://localhost`, `http://127.0.0.1`, `http://[::1]` on any
@@ -241,7 +241,14 @@ pipx run analytics-mcp \
   ```
 
   To also require an RFC 7591 Bearer initial access token on `POST /register`,
-  set `ANALYTICS_MCP_DCR_TOKEN` (or `--dcr-token`).
+  set `ANALYTICS_MCP_DCR_TOKEN` (or `--dcr-token`). Leave this unset for
+  standard MCP clients such as `claude.ai`, Claude Code, or Gemini CLI that
+  rely on open DCR, and set it only in managed environments where you control
+  client provisioning.
+
+  Built-in OAuth rate limiting keys on the peer socket IP; behind a reverse
+  proxy or Cloud Run (where requests may share a proxy peer IP), pair this with
+  edge rate limiting such as Cloud Armor for larger multi-user deployments.
 
 ### Deploy with Docker & Google Cloud Run 🐳
 

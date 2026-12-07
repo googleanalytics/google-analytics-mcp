@@ -380,6 +380,44 @@ class TestStateEvictionProtections(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(await provider.load_access_token("user-a-token"))
         self.assertEqual(len(provider._access_tokens), 2)
 
+    async def test_refresh_checks_capacity_before_calling_google(self):
+        """Tests refresh fails before calling Google if store is full."""
+        provider = _make_provider(max_stored_entries=1)
+        c1 = _make_client("http://127.0.0.1:8001/cb", client_id="client-1")
+        await provider.register_client(c1)
+
+        # Store is full with another active user's token; user B's previous
+        # active_access_token has already expired/been removed.
+        provider._access_tokens["user-a-token"] = oauth.GoogleAccessToken(
+            token="user-a-token",
+            client_id="client-1",
+            scopes=provider.google_scopes,
+            expires_at=int(time.time()) + 3600,
+            resource=provider.resource_server_url,
+            google_access_token="ya29.user-a",
+        )
+        user_b_refresh = oauth.GoogleRefreshToken(
+            token="user-b-refresh",
+            client_id="client-1",
+            scopes=provider.google_scopes,
+            resource=provider.resource_server_url,
+            google_refresh_token="1//user-b-google-refresh",
+            active_access_token="expired-missing-token",
+        )
+        provider._refresh_tokens[user_b_refresh.token] = user_b_refresh
+
+        mock_http = AsyncMock()
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__.return_value = mock_http
+        with patch(
+            "analytics_mcp.oauth.httpx.AsyncClient", return_value=mock_cm
+        ):
+            with self.assertRaises(oauth.TokenError) as ctx:
+                await provider.exchange_refresh_token(c1, user_b_refresh, [])
+        self.assertEqual(ctx.exception.error, "invalid_request")
+        mock_http.post.assert_not_awaited()
+        self.assertIn("user-a-token", provider._access_tokens)
+
 
 class TestOAuthHttpEndpointsSecurity(unittest.TestCase):
     """End-to-end HTTP tests via Starlette TestClient for DCR, tokens, and rate limits."""

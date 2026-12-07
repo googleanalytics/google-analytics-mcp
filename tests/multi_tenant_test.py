@@ -273,7 +273,7 @@ class TestGoogleOAuthProvider(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client_query["state"], ["client-state-xyz"])
         mcp_code_str = client_query["code"][0]
 
-        # 4. Exchange MCP authorization code for OAuth tokens
+        # 4. Exchange MCP authorization code for opaque MCP OAuth tokens
         code_obj = await provider.load_authorization_code(
             mcp_client, mcp_code_str
         )
@@ -281,33 +281,68 @@ class TestGoogleOAuthProvider(unittest.IsolatedAsyncioTestCase):
         oauth_token = await provider.exchange_authorization_code(
             mcp_client, code_obj
         )
-        self.assertEqual(oauth_token.access_token, "ya29.google-access-token")
-        self.assertEqual(oauth_token.refresh_token, "1//google-refresh-token")
+        # Returned tokens must be opaque server-issued tokens, never raw Google tokens
+        self.assertNotEqual(
+            oauth_token.access_token, "ya29.google-access-token"
+        )
+        self.assertNotEqual(
+            oauth_token.refresh_token, "1//google-refresh-token"
+        )
+        self.assertIsNotNone(oauth_token.refresh_token)
 
-        # 5. Verify access token is loaded by verifier
+        # 5. Verify opaque MCP access token resolves to server-side Google token
         loaded_access = await provider.load_access_token(
-            "ya29.google-access-token"
+            oauth_token.access_token
         )
         self.assertIsNotNone(loaded_access)
         self.assertEqual(loaded_access.client_id, "mcp-test-client")
+        self.assertEqual(
+            loaded_access.google_access_token, "ya29.google-access-token"
+        )
+        # Raw Google token must NOT be accepted directly in --oauth mode
+        self.assertIsNone(
+            await provider.load_access_token("ya29.google-access-token")
+        )
 
-    async def test_stateless_token_introspection_fallback(self):
-        """Tests that load_access_token falls back to Google tokeninfo across instances."""
+    async def test_unknown_tokens_rejected_and_revocation_clears_pair(self):
+        """Tests that unknown/raw Google tokens are rejected and revoke clears pair."""
         provider = oauth.GoogleOAuthProvider(
             google_client_id="google-client-id",
             google_client_secret="google-client-secret",
             issuer_url="http://127.0.0.1:8080",
             allow_write=False,
         )
-        fake_response = MagicMock()
-        fake_response.status_code = 200
-        fake_response.json.return_value = {
-            "aud": "google-client-id",
-            "scope": "https://www.googleapis.com/auth/analytics.readonly",
-            "expires_in": "1800",
-        }
+        # Unknown tokens and raw Google tokens must be rejected without calling Google
+        self.assertIsNone(
+            await provider.load_access_token("ya29.raw-google-token")
+        )
+        self.assertIsNone(await provider.load_access_token("unknown-opaque"))
+
+        # Issue an opaque token pair and verify revocation clears both tokens
+        # and revokes the upstream Google refresh token in POST body
+        mcp_access = oauth.GoogleAccessToken(
+            token="mcp-opaque-access",
+            client_id="mcp-client-1",
+            scopes=["https://www.googleapis.com/auth/analytics.readonly"],
+            expires_at=int(1e12),
+            resource="http://127.0.0.1:8080/mcp",
+            subject="subj-1",
+            google_access_token="ya29.upstream-access",
+            refresh_token_id="mcp-opaque-refresh",
+        )
+        mcp_refresh = oauth.GoogleRefreshToken(
+            token="mcp-opaque-refresh",
+            client_id="mcp-client-1",
+            scopes=["https://www.googleapis.com/auth/analytics.readonly"],
+            resource="http://127.0.0.1:8080/mcp",
+            subject="subj-1",
+            google_refresh_token="1//upstream-refresh",
+            active_access_token="mcp-opaque-access",
+        )
+        provider._access_tokens[mcp_access.token] = mcp_access
+        provider._refresh_tokens[mcp_refresh.token] = mcp_refresh
+
         mock_http_client = AsyncMock()
-        mock_http_client.post.return_value = fake_response
         mock_client_cm = AsyncMock()
         mock_client_cm.__aenter__.return_value = mock_http_client
 
@@ -315,52 +350,17 @@ class TestGoogleOAuthProvider(unittest.IsolatedAsyncioTestCase):
             "analytics_mcp.oauth.httpx.AsyncClient",
             return_value=mock_client_cm,
         ):
-            loaded_a = await provider.load_access_token(
-                "ya29.stateless-token-a"
-            )
-            loaded_b = await provider.load_access_token(
-                "ya29.stateless-token-b"
-            )
-            self.assertIsNotNone(loaded_a)
-            self.assertIsNotNone(loaded_b)
-            self.assertEqual(loaded_a.token, "ya29.stateless-token-a")
-            self.assertEqual(
-                loaded_a.scopes,
-                ["https://www.googleapis.com/auth/analytics.readonly"],
-            )
-            # Distinct introspected tokens must never share the same subject
-            self.assertIsNotNone(loaded_a.subject)
-            self.assertNotEqual(loaded_a.subject, loaded_b.subject)
-            mock_http_client.post.assert_any_await(
-                oauth.GOOGLE_TOKENINFO_URL,
-                data={"access_token": "ya29.stateless-token-a"},
-            )
+            await provider.revoke_token(mcp_access)
 
-            # Verify revoke_token passes token in POST body (never query params)
-            await provider.revoke_token(loaded_a)
-            mock_http_client.post.assert_any_await(
-                oauth.GOOGLE_REVOKE_URL,
-                data={"token": "ya29.stateless-token-a"},
-            )
-
-        # Verify tokens issued to a different Google OAuth client_id are rejected
-        wrong_aud_response = MagicMock()
-        wrong_aud_response.status_code = 200
-        wrong_aud_response.json.return_value = {
-            "aud": "other-unrelated-client-id",
-            "scope": "https://www.googleapis.com/auth/analytics.readonly",
-            "expires_in": "1800",
-        }
-        mock_http_client.post.return_value = wrong_aud_response
-        with patch(
-            "analytics_mcp.oauth.httpx.AsyncClient",
-            return_value=mock_client_cm,
-        ):
-            rejected = await provider.load_access_token("ya29.other-app-token")
-            self.assertIsNone(rejected)
+        self.assertIsNone(await provider.load_access_token("mcp-opaque-access"))
+        self.assertNotIn("mcp-opaque-refresh", provider._refresh_tokens)
+        mock_http_client.post.assert_awaited_once_with(
+            oauth.GOOGLE_REVOKE_URL,
+            data={"token": "1//upstream-refresh"},
+        )
 
     async def test_refresh_token_rotation_and_scope_narrowing(self):
-        """Tests that exchange_refresh_token forwards scopes and rotates refresh tokens."""
+        """Tests that exchange_refresh_token forwards scopes and rotates opaque tokens."""
         provider = oauth.GoogleOAuthProvider(
             google_client_id="google-client-id",
             google_client_secret="google-client-secret",
@@ -372,15 +372,30 @@ class TestGoogleOAuthProvider(unittest.IsolatedAsyncioTestCase):
             redirect_uris=[AnyUrl("http://localhost:3000/callback")],
         )
         await provider.register_client(mcp_client)
-        old_refresh = oauth.RefreshToken(
-            token="1//old-refresh-token",
+        old_access = oauth.GoogleAccessToken(
+            token="mcp-old-access",
+            client_id="mcp-test-client",
+            scopes=[
+                "https://www.googleapis.com/auth/analytics.readonly",
+                "https://www.googleapis.com/auth/analytics.edit",
+            ],
+            expires_at=int(1e12),
+            resource="http://127.0.0.1:8080/mcp",
+            google_access_token="ya29.old-access",
+            refresh_token_id="mcp-old-refresh",
+        )
+        old_refresh = oauth.GoogleRefreshToken(
+            token="mcp-old-refresh",
             client_id="mcp-test-client",
             scopes=[
                 "https://www.googleapis.com/auth/analytics.readonly",
                 "https://www.googleapis.com/auth/analytics.edit",
             ],
             resource="http://127.0.0.1:8080/mcp",
+            google_refresh_token="1//old-refresh-token",
+            active_access_token="mcp-old-access",
         )
+        provider._access_tokens[old_access.token] = old_access
         provider._refresh_tokens[old_refresh.token] = old_refresh
 
         fake_response = MagicMock()
@@ -404,21 +419,32 @@ class TestGoogleOAuthProvider(unittest.IsolatedAsyncioTestCase):
                 mcp_client, old_refresh, narrowed
             )
 
-        self.assertEqual(new_token.access_token, "ya29.refreshed-access")
-        self.assertEqual(new_token.refresh_token, "1//rotated-refresh-token")
+        self.assertNotEqual(new_token.access_token, "ya29.refreshed-access")
+        self.assertNotEqual(new_token.refresh_token, "1//rotated-refresh-token")
+        self.assertNotEqual(new_token.access_token, "mcp-old-access")
+        self.assertNotEqual(new_token.refresh_token, "mcp-old-refresh")
         self.assertEqual(
             new_token.scope,
             "https://www.googleapis.com/auth/analytics.readonly",
         )
+        # Previous MCP access and refresh tokens must both be invalidated
+        self.assertIsNone(await provider.load_access_token("mcp-old-access"))
         self.assertIsNone(
-            await provider.load_refresh_token(
-                mcp_client, "1//old-refresh-token"
-            )
+            await provider.load_refresh_token(mcp_client, "mcp-old-refresh")
         )
-        self.assertIsNotNone(
-            await provider.load_refresh_token(
-                mcp_client, "1//rotated-refresh-token"
-            )
+        loaded_new_access = await provider.load_access_token(
+            new_token.access_token
+        )
+        self.assertIsNotNone(loaded_new_access)
+        self.assertEqual(
+            loaded_new_access.google_access_token, "ya29.refreshed-access"
+        )
+        loaded_new_refresh = await provider.load_refresh_token(
+            mcp_client, new_token.refresh_token
+        )
+        self.assertIsNotNone(loaded_new_refresh)
+        self.assertEqual(
+            loaded_new_refresh.google_refresh_token, "1//rotated-refresh-token"
         )
         mock_http_client.post.assert_awaited_once_with(
             oauth.GOOGLE_TOKEN_URL,

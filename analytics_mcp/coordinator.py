@@ -226,11 +226,17 @@ _WRITE_MCP_TOOLS = _prepare_mcp_tools(write_tools)
 def _extract_bearer_token(ctx) -> str | None:
     """Extracts an OAuth2 Bearer token from the MCP request context if present."""
     # Path 1: When built-in MCP OAuth (--oauth) is enabled, the MCP SDK's
-    # AuthContextMiddleware validates the token and stores it in a ContextVar
-    # accessible via get_access_token().
+    # AuthContextMiddleware validates the opaque MCP token and stores the
+    # resulting GoogleAccessToken in a ContextVar accessible via
+    # get_access_token(). Resolve the upstream Google access token kept
+    # server-side so raw Google tokens never leave the server.
     auth_token = get_access_token()
-    if auth_token and auth_token.token:
-        return auth_token.token
+    if auth_token:
+        upstream_token = getattr(auth_token, "google_access_token", None)
+        if upstream_token:
+            return upstream_token
+        if auth_token.token:
+            return auth_token.token
 
     # Path 2: In pass-through HTTP mode (--transport=http without --oauth),
     # an upstream agent framework (e.g. Google ADK) handles OAuth and forwards

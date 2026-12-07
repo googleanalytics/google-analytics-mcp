@@ -196,12 +196,17 @@ When the MCP client connects to `http://127.0.0.1:8080/mcp` (or
 `/register`, and automatically opens the end user's browser to Google's OAuth
 consent screen.
 
-> **Deployment Note**: The built-in `--oauth` provider stores dynamic client
-> registrations, pending authorization state, and refresh tokens in process
-> memory. Deploy `--oauth` as a single instance (or with sticky sessions) and
-> note that server restarts require clients to re-authenticate. For fully
-> stateless horizontal scaling across replicas, use Option A (external OAuth
-> via ADK + `--transport http --stateless-http`).
+> **Deployment Note**: The built-in `--oauth` provider issues opaque
+> server-side MCP tokens (keeping upstream Google tokens on the server) and
+> stores dynamic client registrations, pending authorization state, and token
+> mappings in process memory. By default, only loopback HTTP redirect URIs are
+> allowed; set `ANALYTICS_MCP_ALLOWED_REDIRECT_URIS` for hosted web MCP clients
+> (for example `https://claude.ai/api/mcp/auth_callback`), and optionally set
+> `ANALYTICS_MCP_DCR_TOKEN` to require a Bearer token on `POST /register`.
+> Deploy `--oauth` as a single instance (or with sticky sessions) and note that
+> server restarts require clients to re-authenticate. For fully stateless
+> horizontal scaling across replicas, use Option A (external OAuth via ADK +
+> `--transport http --stateless-http`).
 
 > **Local Testing Tip**: When testing `--oauth` locally without
 > `ANALYTICS_MCP_ISSUER_URL`, configure your MCP client URL with

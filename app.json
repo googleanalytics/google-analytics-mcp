@@ -1,0 +1,6 @@
+{
+  "id": "google-analytics-mcp",
+  "name": "Google Analytics",
+  "description": "Read-only Google Analytics 4 reports and property details over MCP, from Google's official google-analytics-mcp server.",
+  "version": "0.1.0"
+}

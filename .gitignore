@@ -52,8 +52,7 @@ env/
 venv/
 .venv/
 
-# pyenv
-.python-version
+# The Python version is tracked for reproducible deployments.
 
 # Test logs
 coverage.xml

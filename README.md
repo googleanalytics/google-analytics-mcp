@@ -1,7 +1,7 @@
 # Google Analytics MCP Server (Experimental)
 
 [![PyPI version](https://img.shields.io/pypi/v/analytics-mcp.svg)](https://pypi.org/project/analytics-mcp/)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/)
 [![GitHub branch check runs](https://img.shields.io/github/check-runs/googleanalytics/google-analytics-mcp/main)](https://github.com/googleanalytics/google-analytics-mcp/actions?query=branch%3Amain++)
 [![PyPI - Downloads](https://img.shields.io/pypi/dm/analytics-mcp)](https://pypi.org/project/analytics-mcp/)
 [![GitHub stars](https://img.shields.io/github/stars/googleanalytics/google-analytics-mcp?style=social)](https://github.com/googleanalytics/google-analytics-mcp/stargazers)
@@ -60,6 +60,8 @@ Setup involves the following steps:
 1.  Configure Gemini.
 
 ### Configure Python 🐍
+
+Use Python 3.12 for this pinned build.
 
 [Install pipx](https://pipx.pypa.io/stable/#install-pipx).
 
@@ -205,3 +207,48 @@ Here are some sample prompts to get you started:
 ## Contributing ✨
 
 Contributions welcome! See the [Contributing Guide](CONTRIBUTING.md).
+
+
+## Local validation of mock-only HTTP preview
+
+The Preview branch uses the conventional root `app.py` ASGI entrypoint,
+which re-exports `analytics_mcp.vercel_app:app` at `/mcp`.
+The original stdio entrypoint and Google Analytics tools remain separate.
+The HTTP preview exposes nine fixed synthetic fixtures, never live analytics,
+and its mock output envelope is intentionally different from live GA responses.
+
+Runtime requirements for a future preview (configuration only; do not deploy
+until separately approved):
+
+- Platform-supplied `VERCEL=1`, `VERCEL_ENV=preview`, and exact
+  `VERCEL_URL` on the standard `.vercel.app` domain. If supplied,
+  `VERCEL_TARGET_ENV` must also be `preview`. The production URL metadata
+  must be present and distinct; production and branch aliases are disallowed.
+- `MCP_DATA_MODE=mock`. Missing or unrecognized values disable HTTP MCP.
+- A separately authorized preview-only `MCP_API_TOKEN` (32–256 URL-safe
+  characters, high entropy); do not store it in source or logs.
+- No Google credentials, live API calls, domain aliases, or protection bypass
+  changes. Keep Vercel Authentication enabled. Verify the actual generated
+  hostname and Preview target in the dashboard before sending any requests.
+- `MCP_LOCAL_TEST=1` is for isolated local tests only, with no Vercel metadata.
+  The local test host must be exactly `localhost` or `127.0.0.1`.
+
+The pinned Python 3.12 Linux runtime lock is `requirements.txt`. It includes
+hashes for the resolved package distributions. To reproduce the isolated
+runtime from a populated local uv cache:
+
+```sh
+uv venv --offline --no-python-downloads --python 3.12 .venv
+uv pip sync --offline --require-hashes --python .venv/bin/python requirements.txt
+uv pip check --python .venv/bin/python
+.venv/bin/python -m unittest discover -s tests -p '*_test.py'
+```
+
+This isolated Preview branch intentionally uses only the hash-pinned
+`requirements.txt` for Vercel. The native `uv.lock` could not be generated
+from the offline cache. The developer package manifest is preserved as
+`pyproject.development.toml` instead of competing with the runtime manifest.
+Do not merge this Preview-only packaging layout into main. Main keeps its
+normal development workflow. No live Google credentials or application secret
+are supplied. Until a separate authentication review approves a token, the
+HTTP endpoint will fail closed.
